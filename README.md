@@ -13,6 +13,7 @@ Built for AI agents (Claude Code, Cursor) and for people who are tired of flaky 
 ![Android](https://img.shields.io/badge/Android-adb-3DDC84?logo=android&logoColor=white)
 ![iOS](https://img.shields.io/badge/iOS-Simulator-000?logo=apple&logoColor=white)
 ![no python](https://img.shields.io/badge/python-not%20needed-lightgrey)
+![license](https://img.shields.io/badge/license-MIT-blue)
 
 </div>
 
@@ -235,5 +236,6 @@ The tests run offline. They cover the awk pieces on real Android captures and th
 ---
 
 <div align="center">
-Made with bash, awk, jq and a lot of <code>uiautomator dump</code>. 🧶
+Made with bash, awk, jq and a lot of <code>uiautomator dump</code>. 🧶<br>
+<a href="LICENSE">MIT License</a>
 </div>
