@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Fake adb for offline tests: two screens from fixtures, "Entrar" leads to the booking, back returns.
+# State in $FAKE_STATE (current screen name). Logs every shell command to $FAKE_STATE.log.
+S="${FAKE_STATE:?}"; FX="$(cd "$(dirname "$0")" && pwd)/fixtures"
+[ -f "$S" ] || echo entrar > "$S"
+[ "$1" = -s ] && shift 2
+case "$1" in
+  devices) printf 'List of devices attached\nfake-1\tdevice product:x model:Fake_Phone\n'; exit 0 ;;
+  exec-out) cat "$FX/pixel.png" 2>/dev/null; exit 0 ;;
+  shell) shift ;;
+esac
+[ "$1" = -t ] && shift 2
+cmd="$*"
+echo "$cmd" >> "$S.log"
+cur=$(cat "$S")
+case "$cmd" in
+  *"uiautomator dump"*)
+    echo "@@ACT   topResumedActivity=ActivityRecord{1 u0 dev.rotaviva.app/.MainActivity t5}"
+    echo "@@FOCUS   mCurrentFocus=Window{a u0 dev.rotaviva.app/dev.rotaviva.app.MainActivity}"
+    echo "@@IME   mInputShown=false"
+    echo "@@T0 $(date +%s).000"; echo "@@T1 $(date +%s).500"; echo "@@XML"; cat "$FX/android-$cur.xml" ;;
+  *resolve-activity*) printf 'priority=0\ndev.rotaviva.app/.MainActivity\n' ;;
+  "wm size") echo "Physical size: 1080x2400" ;;
+  *"getevent -pl"*) printf 'add device 1: /dev/input/event5\n  name:     "gpio_keys"\nadd device 2: /dev/input/event2\n  name:     "sec_touchscreen"\n  events:\n    ABS (0003): ABS_MT_POSITION_X     : value 0, min 0, max 1079, fuzz 0, flat 0, resolution 0\n                ABS_MT_POSITION_Y     : value 0, min 0, max 2399, fuzz 0, flat 0, resolution 0\n' ;;
+  "date +%s.%N") echo "$(date +%s).250" ;;
+  *force-stop*|*monkey*|*"am start"*) echo entrar > "$S" ;;
+  *"input tap"*)
+    set -- $cmd; x=$3; y=$4
+    if [ "$cur" = entrar ] && [ "$y" -ge 953 ] && [ "$y" -le 1090 ]; then echo reserva > "$S"; fi ;;
+  *KEYCODE_BACK*) echo entrar > "$S" ;;
+esac
+exit 0

@@ -1,0 +1,853 @@
+#!/usr/bin/env bash
+# navloom: observe, drive, record and replay Android apps over adb.
+# Bash 3.2+, awk and jq. Logic lives in lib/*.awk; this file orchestrates adb and files.
+set -u
+
+self="$0"
+while [ -L "$self" ]; do
+  link=$(readlink "$self"); case "$link" in /*) self="$link" ;; *) self="$(dirname "$self")/$link" ;; esac
+done
+NL_HOME=$(cd "$(dirname "$self")/.." && pwd)
+LIB="$NL_HOME/lib"
+NL_SELF="$NL_HOME/bin/navloom"
+VERSION=0.1.0
+
+die() { echo "ERRO: $*" >&2; exit 1; }
+say() { printf '%s\n' "$*"; }
+xawk() { LC_ALL=C awk -f "$LIB/common.awk" "$@"; }
+xfn() { LC_ALL=C awk -v FN="$1" -v ARG="${2:-}" -f "$LIB/common.awk" -f "$LIB/fn.awk"; }
+now_iso() { date +%Y-%m-%dT%H:%M:%S; }
+
+# ---------------------------------------------------------------- map folder and config
+
+MAP="${NAVLOOM_MAP:-}"
+DEVICE="${NAVLOOM_DEVICE:-}"
+args=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --map) MAP="$2"; shift 2 ;;
+    --map=*) MAP="${1#--map=}"; shift ;;
+    --device) DEVICE="$2"; shift 2 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+set -- ${args[@]+"${args[@]}"}
+[ -n "$MAP" ] || MAP="./navloom-map"
+ST="$MAP/.navloom"
+CONF="$ST/config"
+
+conf_get() { [ -f "$CONF" ] && awk -F= -v k="$1" '$1==k{sub(/^[^=]*=/,""); print; exit}' "$CONF"; }
+conf_set() {
+  mkdir -p "$ST"; touch "$CONF"
+  awk -F= -v k="$1" -v v="$2" 'BEGIN{d=0} $1==k{print k"="v; d=1; next} {print} END{if(!d) print k"="v}' "$CONF" > "$CONF.tmp" && mv "$CONF.tmp" "$CONF"
+}
+load_conf() {
+  [ -f "$CONF" ] || die "mapa sem configuração em $MAP: rode \`navloom init --device <id> --app <pacote>\` (ou passe --map)"
+  APP=$(conf_get app); [ -n "$DEVICE" ] || DEVICE=$(conf_get device)
+  W=$(conf_get w); H=$(conf_get h); SHOTS=$(conf_get screenshots); PLATFORM=$(conf_get platform); PLATFORM=${PLATFORM:-android}
+  [ -n "$APP" ] && [ -n "$DEVICE" ] || die "configuração incompleta em $CONF"
+}
+
+ADB="${NAVLOOM_ADB:-}"
+if [ -z "$ADB" ]; then
+  ADB=$(command -v adb 2>/dev/null || true)
+  [ -n "$ADB" ] || ADB="$HOME/Library/Android/sdk/platform-tools/adb"
+fi
+adb_() { "$ADB" -s "$DEVICE" "$@" </dev/null; }
+ash() { adb_ shell "$1"; }
+
+# ---------------------------------------------------------------- device drivers (android: adb; ios: navloom agent)
+# Every device action goes through dev_*: coordinates in device units (pixels on Android, points on iOS).
+IOS_HOME="${NAVLOOM_IOS_HOME:-$HOME/.navloom/ios}"
+ios_dir() { printf '%s/%s' "$IOS_HOME" "$DEVICE"; }
+# the agent is a UI test that keeps running on the simulator and takes commands through files
+ios_agent_up() {
+  local d; d=$(ios_dir)
+  [ -f "$d/ready" ] && [ -f "$d/pid" ] && kill -0 "$(cat "$d/pid")" 2>/dev/null
+}
+ios_agent_start() {
+  local d xr build="$IOS_HOME/build"
+  d=$(ios_dir); mkdir -p "$d"
+  ios_agent_up && return 0
+  rm -f "$d/ready" "$d/quit" "$d/cmd" "$d/out"
+  xr=$(ls "$build"/Build/Products/*.xctestrun 2>/dev/null | head -1)
+  if [ -z "$xr" ]; then
+    say "preparando o agente iOS (uma vez, ~1 min)..." >&2
+    xcodebuild -project "$NL_HOME/ios/NavloomAgent.xcodeproj" -scheme NavloomAgent -sdk iphonesimulator \
+      -destination "id=$DEVICE" -derivedDataPath "$build" build-for-testing > "$IOS_HOME/build.log" 2>&1 ||
+      die "não deu para compilar o agente iOS (veja $IOS_HOME/build.log)"
+    xr=$(ls "$build"/Build/Products/*.xctestrun | head -1)
+  fi
+  TEST_RUNNER_NAVLOOM_DIR="$d" nohup xcodebuild test-without-building -xctestrun "$xr" -destination "id=$DEVICE" \
+    -only-testing:NavloomAgent/NavloomAgent/testServe > "$d/agent.log" 2>&1 < /dev/null &
+  echo $! > "$d/pid"
+  local i=0; while [ ! -f "$d/ready" ] && [ $i -lt 240 ]; do sleep 0.5; i=$((i + 1)); done
+  [ -f "$d/ready" ] || die "o agente iOS não respondeu (veja $d/agent.log)"
+}
+ios_ask() {   # one command -> answer on stdout
+  local d out i=0; d=$(ios_dir)
+  ios_agent_up || ios_agent_start
+  rm -f "$d/out"; printf '%s' "$1" > "$d/cmd.tmp"; mv "$d/cmd.tmp" "$d/cmd"
+  while [ ! -f "$d/out" ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done
+  [ -f "$d/out" ] || die "o agente iOS não respondeu a: $1"
+  out=$(cat "$d/out"); rm -f "$d/out"
+  case "$out" in ERR*) echo "$out" >&2; return 1 ;; esac
+  printf '%s\n' "$out"
+}
+is_ios() { [ "${PLATFORM:-android}" = ios ]; }
+dev_tap() { if is_ios; then ios_ask "tap $1 $2" >/dev/null; else ash "input tap $1 $2"; fi; }
+dev_long() { if is_ios; then ios_ask "long $1 $2 ${3:-800}" >/dev/null; else ash "input swipe $1 $2 $1 $2 ${3:-800}"; fi; }
+dev_double() { if is_ios; then ios_ask "double $1 $2" >/dev/null; else ash "input tap $1 $2; input tap $1 $2"; fi; }
+dev_swipe() { if is_ios; then ios_ask "swipe $1 $2 $3 $4 ${5:-300}" >/dev/null; else ash "input swipe $1 $2 $3 $4 ${5:-300}"; fi; }
+dev_text() {
+  if is_ios; then ios_ask "text $1" >/dev/null; return; fi
+  local esc; esc=$(printf '%s' "$1" | sed -e 's/%/\\%/g' -e 's/ /%s/g' -e "s/'/'\\\\''/g")
+  ash "input text '$esc'"
+}
+dev_clear() {
+  if is_ios; then ios_ask "text $(printf '\\b%.0s' $(seq 1 40))" >/dev/null 2>&1 || true; return; fi
+  ash "input keyevent KEYCODE_MOVE_END; input keyevent $(printf 'KEYCODE_DEL %.0s' $(seq 1 40))"
+}
+dev_key() {   # enter back home tab delete search escape recent | KEYCODE_*
+  if is_ios; then
+    case "$1" in
+      home) ios_ask home >/dev/null ;;
+      back) ios_ask "swipe 2 $((H / 2)) $((W * 7 / 10)) $((H / 2)) 250" >/dev/null ;;   # iOS has no back key: edge swipe
+      enter|KEYCODE_ENTER) ios_ask "text $(printf '\n')" >/dev/null ;;
+      *) die "tecla $1 não existe no iOS" ;;
+    esac; return
+  fi
+  local code
+  case "$1" in
+    enter) code=KEYCODE_ENTER ;; back) code=KEYCODE_BACK ;; home) code=KEYCODE_HOME ;; tab) code=KEYCODE_TAB ;;
+    delete) code=KEYCODE_DEL ;; search) code=KEYCODE_SEARCH ;; escape) code=KEYCODE_ESCAPE ;; recent) code=KEYCODE_APP_SWITCH ;;
+    KEYCODE_*) code=$1 ;; *) code="KEYCODE_$(printf '%s' "$1" | tr a-z A-Z)" ;;
+  esac
+  ash "input keyevent $code"
+}
+dev_shot() { if is_ios; then ios_ask "shot $1" >/dev/null; else adb_ exec-out screencap -p > "$1" 2>/dev/null; fi; }
+dev_stop_app() { is_ios && return 0; ash "am force-stop $APP" >/dev/null; }
+dev_start_app() {   # fresh 0|1
+  if is_ios; then ios_ask "launch $APP $1" >/dev/null; return; fi
+  [ "$1" = 1 ] && dev_stop_app
+  start_app
+}
+
+# ---------------------------------------------------------------- capture and screens
+
+CAPTURE_SCRIPT='dumpsys activity activities | grep -E "topResumedActivity|mResumedActivity" | head -1 | sed "s/^/@@ACT /"; dumpsys window displays | grep -E "mCurrentFocus=" | head -1 | sed "s/^/@@FOCUS /"; dumpsys input_method | grep -E "mInputShown" | head -1 | sed "s/^/@@IME /"; echo "@@T0 $(date +%s.%N)"; rm -f XMLF; uiautomator dump XMLF >/dev/null 2>&1 || (sleep 0.4; uiautomator dump XMLF >/dev/null 2>&1); echo "@@T1 $(date +%s.%N)"; echo @@XML; cat XMLF'
+
+# raw capture to $1 (slot $2 keeps parallel dumps apart); retries a dump that came back empty
+capture_raw() {
+  local out="$1" slot="${2:-}" script tries=0
+  if is_ios; then ios_ask "tree $APP" > "$out" && grep -q '</hierarchy>' "$out"; return; fi
+  script=${CAPTURE_SCRIPT//XMLF//sdcard/navloom${slot:+-$slot}.xml}
+  while [ $tries -lt 3 ]; do
+    ash "$script" > "$out" 2>/dev/null
+    grep -q '</hierarchy>' "$out" && return 0
+    tries=$((tries + 1)); sleep 0.5
+  done
+  return 1
+}
+parse_raw() { xawk -v W="$W" -v H="$H" -v APP="$APP" -f "$LIB/parse.awk" "$1"; }
+scr_hash() { awk -F'\t' '$1=="E"{print $3, $5} $1=="I"&&$2=="kbd"{print "kbd", $3}' "$1" | cksum | awk '{print $1}'; }
+scr_info() { awk -F'\t' -v k="$2" '$1=="I"&&$2==k{print $3; exit}' "$1"; }
+
+screen_name() { awk -F'\t' -v id="$1" '$1==id{print $5; exit}' "$MAP/screens.tsv" 2>/dev/null; }
+
+# identify the screen in screen file $1; creates it when new. Sets SID and ISNEW.
+identify() {
+  local scr="$1" res kind name
+  mkdir -p "$MAP/screens"; touch "$MAP/screens.tsv" "$MAP/edges.tsv"
+  res=$(xawk -v SCR="$scr" -v DIR="$MAP" -v PREV="${SCROLL_FROM:-}" -f "$LIB/identify.awk")
+  SID=$(printf '%s' "$res" | cut -f2); ISNEW=0
+  # kept by a scroll with little overlap: remember this look too (at most 6), so the next visit down there matches
+  if [ "$(printf '%s' "$res" | cut -f4)" = scrolled ] && awk -v s="$(printf '%s' "$res" | cut -f3)" 'BEGIN{exit !(s < 0.40)}'; then
+    local n=0; [ -f "$MAP/screens/$SID.alts" ] && n=$(wc -l < "$MAP/screens/$SID.alts"); n=$((n + 0))
+    if [ "$n" -lt 6 ]; then
+      awk -F'\t' '$1=="S"{print $2}' "$scr" | sort > "$MAP/screens/$SID.alt$((n + 1)).sig"
+      echo "$SID.alt$((n + 1)).sig" >> "$MAP/screens/$SID.alts"
+    fi
+  fi
+  if [ "${res%%	*}" = NEW ]; then
+    ISNEW=1; name=$(printf '%s' "$res" | cut -f3); kind=$(printf '%s' "$res" | cut -f4)
+    awk -F'\t' '$1=="S"{print $2}' "$scr" | sort > "$MAP/screens/$SID.sig"
+    cp "$scr" "$MAP/screens/$SID.first.scr"   # the layout on arrival, kept for the person recordings
+    printf '%s\t%s\t%s\t%s\t%s\t0\t%s\t%s\n' "$SID" "$kind" "$(scr_info "$scr" activity)" "$(scr_info "$scr" header)" "$name" "$(now_iso)" "$(now_iso)" >> "$MAP/screens.tsv"
+  fi
+  cp "$scr" "$MAP/screens/$SID.scr"
+}
+visit() {
+  awk -F'\t' -v OFS='\t' -v id="$1" -v t="$(now_iso)" '$1==id{$6=$6+1; $8=t} {print}' "$MAP/screens.tsv" > "$MAP/screens.tsv.tmp" && mv "$MAP/screens.tsv.tmp" "$MAP/screens.tsv"
+}
+screenshot() {   # first visit only, JPEG on macOS
+  local sid="$1" png="$MAP/screens/$1.png"
+  [ "${SHOTS:-1}" = 0 ] && return 0
+  [ -f "$MAP/screens/$sid.jpg" ] || [ -f "$png" ] && return 0
+  dev_shot "$png" || { rm -f "$png"; return 0; }
+  [ -s "$png" ] || { rm -f "$png"; return 0; }
+  if command -v sips >/dev/null 2>&1; then
+    sips -s format jpeg -s formatOptions 60 -Z 1000 "$png" --out "$MAP/screens/$sid.jpg" >/dev/null 2>&1 && rm -f "$png"
+  fi
+}
+render_screen() {
+  local sid="$1" shot="" visits name
+  [ -f "$MAP/screens/$sid.scr" ] || return 0
+  [ -f "$MAP/screens/$sid.jpg" ] && shot="$sid.jpg"; [ -z "$shot" ] && [ -f "$MAP/screens/$sid.png" ] && shot="$sid.png"
+  visits=$(awk -F'\t' -v id="$sid" '$1==id{print $6; exit}' "$MAP/screens.tsv"); name=$(screen_name "$sid")
+  touch "$MAP/screens/$sid.notes"
+  xawk -v SID="$sid" -v NAME="${name:-$sid}" -v APP="$APP" -v PLATFORM="$PLATFORM" -v VISITS="${visits:-0}" -v SHOT="$shot" \
+    -v EDGES="$MAP/edges.tsv" -v NOTES="$MAP/screens/$sid.notes" -f "$LIB/screen-md.awk" "$MAP/screens/$sid.scr" > "$MAP/screens/$sid.md"
+}
+render_map() {
+  local out="$MAP/MAP.md"
+  {
+    echo "# Mapa de telas: $APP"; echo
+    echo "| tela | nome | tipo | visitas | saídas |"; echo "|---|---|---|---|---|"
+    awk -F'\t' -v E="$MAP/edges.tsv" 'BEGIN{while((getline l<E)>0){split(l,e,"\t"); if(e[1]!=e[5]) out[e[1]]=out[e[1]] (out[e[1]]==""?"":", ") e[5]}}
+      $1!=""{printf "| [%s](screens/%s.md) | %s | %s | %s | %s |\n",$1,$1,$5,$2,$6,out[$1]}' "$MAP/screens.tsv"
+    echo; echo '```mermaid'; echo 'graph LR'
+    awk -F'\t' '$1!=$5 && $5!=""{k=$1"|"$5; if(k in s) next; s[k]=1; l=$4; gsub(/["|]/,"",l); printf "  %s -->|\"%s\"| %s\n", gensub_safe($1), l, gensub_safe($5)}
+      function gensub_safe(x){gsub(/-/,"_",x); return x}' "$MAP/edges.tsv"
+    echo '```'
+  } > "$out"
+}
+add_edge() {   # from action key label to
+  [ -n "$1" ] && [ -n "$5" ] || return 0
+  touch "$MAP/edges.tsv"
+  awk -F'\t' -v OFS='\t' -v f="$1" -v a="$2" -v k="$3" -v l="$4" -v t="$5" 'BEGIN{d=0}
+    $1==f&&$2==a&&$3==k&&$5==t{$6=$6+1; $4=l; d=1} {print} END{if(!d) print f,a,k,l,t,1}' "$MAP/edges.tsv" > "$MAP/edges.tmp" && mv "$MAP/edges.tmp" "$MAP/edges.tsv"
+}
+
+LAST="$ST/last.scr"
+NEW_IDS=" "
+# capture, recognize, remember. Sets SID ISNEW HASH.
+observe_now() {
+  local raw="$ST/cap.txt" scr="$ST/cap.scr"
+  mkdir -p "$ST"
+  capture_raw "$raw" || die "uiautomator não conseguiu capturar a tela (animação contínua ou tela segura?)"
+  parse_raw "$raw" > "$scr" || die "$(scr_info "$scr" error)"
+  identify "$scr"; visit "$SID"
+  [ "$ISNEW" = 1 ] && NEW_IDS="$NEW_IDS $SID "
+  case "$NEW_IDS" in *" $SID "*) ISNEW=1 ;; esac
+  HASH=$(scr_hash "$scr")
+  mv "$scr" "$LAST"; printf '%s\n' "$SID" > "$ST/last.id"
+  [ "$ISNEW" = 1 ] && [ ! -f "$MAP/screens/$SID.jpg" ] && screenshot "$SID"
+  return 0
+}
+# after an action: wait for the screen to settle. uiautomator already waits for the UI to be idle, so one
+# capture that differs from the screen before is enough; a spinner or an unchanged screen gets more captures.
+# NAVLOOM_STRICT=1 also asks for the same structure twice in a row.
+settle() {
+  local before="${1:-}" h1 tries=0
+  sleep "${NAVLOOM_WAIT:-0.6}"
+  observe_now; h1=$HASH
+  if [ "$h1" = "$before" ]; then
+    [ "${NAVLOOM_FAST:-0}" = 1 ] && return 0
+    sleep 0.4; observe_now; return 0
+  fi
+  while [ $tries -lt 3 ]; do
+    [ "${NAVLOOM_STRICT:-0}" != 1 ] && [ "$(scr_info "$LAST" progress)" != 1 ] && return 0
+    sleep 0.3; observe_now
+    [ "$HASH" = "$h1" ] && [ "$(scr_info "$LAST" progress)" != 1 ] && return 0
+    h1=$HASH; tries=$((tries + 1))
+  done
+}
+show() {   # print the compact view of the last observation
+  local all="${1:-0}" title="${2:-}"
+  render_screen "$SID"; render_map
+  [ "${QUIET:-0}" = 1 ] && return 0
+  xawk -v SID="$SID" -v NEW="$ISNEW" -v ALL="$all" -v EDGES="$MAP/edges.tsv" -v TITLE="$title" -f "$LIB/view.awk" "$LAST"
+}
+need_last() { [ -f "$LAST" ] || observe_now; SID=$(cat "$ST/last.id"); ISNEW=0; HASH=$(scr_hash "$LAST"); }
+
+# element line field n
+ef() { printf '%s' "$1" | cut -f"$2"; }
+center() { printf '%s %s' $(( ($(ef "$1" 8) + $(ef "$1" 10)) / 2 )) $(( ($(ef "$1" 9) + $(ef "$1" 11)) / 2 )); }
+target_json() {   # E line -> {"key","rid","label","kind","path","tree","group"}
+  printf '%s\n' "$1" | jq -Rc 'split("\t") | {key: .[4], rid: .[6], label: (.[5] | .[0:80]), kind: .[2], path: .[11], tree: .[12], group: .[13]} | with_entries(select(.value != ""))'
+}
+
+# ---------------------------------------------------------------- recording (agent)
+
+REC="$ST/rec"
+rec_on() { [ -f "$REC" ]; }
+rec_steps() { awk -F= '$1=="steps"{print $2}' "$REC"; }
+rec_step() {   # from action to extra-json [via] [key]
+  rec_on || return 0
+  local steps n
+  steps=$(rec_steps); n=$(( $(wc -l < "$steps") + 1 ))
+  jq -nc --argjson n "$n" --arg from "$1" --arg action "$2" --arg to "$3" --argjson extra "$4" --arg via "${5:-}" --arg key "${6:-}" \
+    '{n: $n, from: $from, action: $action, via: $via, key: $key, to: $to} + $extra | with_entries(select(.value != "" and .value != null))' >> "$steps"
+}
+names_json() { awk -F'\t' '$1!=""{print $1"\t"$5}' "$MAP/screens.tsv" | jq -Rn '[inputs | split("\t") | {(.[0]): .[1]}] | add // {}'; }
+write_flow() {   # meta-json steps-file -> flows/<id>.json + .md
+  local meta="$1" steps="$2" id
+  id=$(printf '%s' "$meta" | jq -r .id)
+  mkdir -p "$MAP/flows"
+  jq -s --argjson m "$meta" '$m + {steps: .}' "$steps" > "$MAP/flows/$id.json"
+  jq -r --argjson names "$(names_json)" -f "$LIB/flow-md.jq" "$MAP/flows/$id.json" > "$MAP/flows/$id.md"
+  FLOW_MD="$MAP/flows/$id.md"
+}
+
+# ---------------------------------------------------------------- actions
+
+# start the app's launcher activity (monkey stopped launching apps on recent Android versions)
+start_app() {
+  local comp; comp=$(conf_get launch)
+  if [ -z "$comp" ]; then
+    comp=$(ash "cmd package resolve-activity --brief -c android.intent.category.LAUNCHER $APP" | tr -d '\r' | grep '/' | tail -1)
+    [ -n "$comp" ] && conf_set launch "$comp"
+  fi
+  if [ -n "$comp" ]; then ash "am start -W -n $comp" >/dev/null 2>&1
+  else ash "monkey -p $APP -c android.intent.category.LAUNCHER 1" >/dev/null 2>&1; fi
+}
+do_launch() {
+  local fresh="$1"
+  dev_start_app "$fresh"
+  sleep "${NAVLOOM_LAUNCH_WAIT:-1.5}"
+  settle ""
+}
+
+cmd_tap() {
+  local q="" long=0 dbl=0 el x y key label kind from before extra
+  while [ $# -gt 0 ]; do case "$1" in --long) long=1 ;; --double) dbl=1 ;; *) q="$1" ;; esac; shift; done
+  [ -n "$q" ] || die "uso: navloom tap <eN | texto | #id | x,y> [--long|--double]"
+  load_conf; need_last
+  el=$(xawk -v MODE=resolve -v Q="$q" -f "$LIB/find.awk" "$LAST")
+  [ -n "$el" ] || die "não achei \"$q\" na tela $SID (veja \`navloom observe --all\`)"
+  if [ "${el%%	*}" = P ]; then
+    x=$(ef "$el" 2); y=$(ef "$el" 3)
+    local hit; hit=$(xawk -v MODE=at -v X="$x" -v Y="$y" -v REACH=0 -f "$LIB/find.awk" "$LAST")
+    if [ -n "$hit" ]; then el=$hit; else
+      key=$(awk -v x="$x" -v y="$y" -v w="$W" -v h="$H" 'BEGIN{printf "pt@%.2f,%.2f", x/w, y/h}')
+      label="ponto da tela"; extra=$(awk -v x="$x" -v y="$y" -v w="$W" -v h="$H" 'BEGIN{printf "{\"point\": [%s, %s]}", int(x/w*1000+.5)/1000, int(y/h*1000+.5)/1000}')
+      el=""
+    fi
+  fi
+  if [ -n "$el" ]; then
+    set -- $(center "$el"); x=$1; y=$2
+    key=$(ef "$el" 5); label=$(ef "$el" 6); extra="{\"target\": $(target_json "$el")}"
+  fi
+  from=$SID; before=$HASH
+  kind=tap
+  if [ $long = 1 ]; then dev_long "$x" "$y" 800; kind=longpress
+  elif [ $dbl = 1 ]; then dev_double "$x" "$y"; kind=doubletap
+  else dev_tap "$x" "$y"; fi
+  settle "$before"
+  add_edge "$from" "$( [ $kind = doubletap ] && echo tap || echo $kind)" "$key" "$label" "$SID"
+  rec_step "$from" "$kind" "$SID" "$extra" "$(printf '%s' "$label" | xfn ucut 60)" "$key"
+  show 0 "$(printf '%s (%s "%s")' "$from" "$kind" "$label")"
+}
+
+cmd_type() {
+  local q="" text="" clear=0 submit=0 env="" el x y from key label have=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --clear) clear=1 ;; --submit) submit=1 ;; --secret-env) env="$2"; shift ;;
+      *) if [ -z "$q" ]; then q="$1"; else text="$1"; have=1; fi ;;
+    esac; shift
+  done
+  [ -n "$q" ] && { [ $have = 1 ] || [ -n "$env" ]; } || die "uso: navloom type <campo> \"texto\" [--clear] [--submit] | navloom type <campo> --secret-env VAR"
+  if [ -n "$env" ]; then
+    text=$(printenv "$env" || true); [ -n "$text" ] || die "PRECISA: a variável $env não está definida (quem tem o valor deve exportá-la no próprio terminal)"
+  fi
+  if printf '%s' "$text" | LC_ALL=C grep -q '[^ -~]'; then die "adb \`input text\` só aceita ASCII; remova acentos"; fi
+  load_conf; need_last
+  el=$(xawk -v MODE=resolve -v Q="$q" -f "$LIB/find.awk" "$LAST")
+  [ -n "$el" ] && [ "${el%%	*}" != P ] || die "não achei o campo \"$q\" na tela $SID"
+  set -- $(center "$el"); x=$1; y=$2; key=$(ef "$el" 5); label=$(ef "$el" 6); from=$SID
+  dev_tap "$x" "$y"; sleep 0.3
+  [ $clear = 1 ] && dev_clear
+  dev_text "$text"
+  [ $submit = 1 ] && dev_key enter
+  settle ""
+  local extra
+  if [ -n "$env" ]; then extra=$(jq -nc --arg f "$label" --arg s "$env" '{field: $f, secret: $s}')
+  else extra=$(jq -nc --arg f "$label" --arg t "$text" '{field: $f, text: $t}'); fi
+  [ $submit = 1 ] && extra=$(printf '%s' "$extra" | jq -c '. + {submit: true}')
+  rec_step "$from" type "$SID" "$extra" "" "$key"
+  show 0 "$(printf '%s (digitou em "%s")' "$from" "$label")"
+}
+
+swipe_frac() {   # x0 y0 x1 y1 ms (fractions)
+  local p; p=$(awk -v a="$1" -v b="$2" -v c="$3" -v d="$4" -v w="$W" -v h="$H" 'BEGIN{printf "%d %d %d %d", a*w, b*h, c*w, d*h}')
+  dev_swipe $p "${5:-300}"
+}
+cmd_scroll() {
+  local dir="${1:-down}" inq="" el from before x0 y0 x1 y1 extra cx cy bw bh
+  shift || true
+  while [ $# -gt 0 ]; do case "$1" in --in) inq="$2"; shift ;; esac; shift; done
+  load_conf; need_last
+  if [ -n "$inq" ]; then el=$(xawk -v MODE=resolve -v Q="$inq" -f "$LIB/find.awk" "$LAST")
+  else el=$(awk -F'\t' '$1=="E"&&$3=="scroll"{a=($10-$8)*($11-$9); if(a>m){m=a; l=$0}} END{print l}' "$LAST"); fi
+  if [ -n "$el" ]; then
+    read -r x0 y0 x1 y1 < <(awk -v a="$(ef "$el" 8)" -v b="$(ef "$el" 9)" -v c="$(ef "$el" 10)" -v d="$(ef "$el" 11)" -v w="$W" -v h="$H" 'BEGIN{printf "%.3f %.3f %.3f %.3f", a/w, b/h, c/w, d/h}')
+  else x0=0; y0=0.15; x1=1; y1=0.85; fi
+  # finger path inside the container, 60% of its size
+  local s; s=$(awk -v d="$dir" -v a="$x0" -v b="$y0" -v c="$x1" -v e="$y1" 'BEGIN{cx=(a+c)/2; cy=(b+e)/2; hy=(e-b)*0.3; hx=(c-a)*0.3
+    if(d=="down") printf "%.3f %.3f %.3f %.3f", cx, cy+hy, cx, cy-hy; else if(d=="up") printf "%.3f %.3f %.3f %.3f", cx, cy-hy, cx, cy+hy;
+    else if(d=="right") printf "%.3f %.3f %.3f %.3f", cx+hx, cy, cx-hx, cy; else printf "%.3f %.3f %.3f %.3f", cx-hx, cy, cx+hx, cy}')
+  from=$SID; before=$HASH
+  swipe_frac $s 400
+  SCROLL_FROM=$from settle "$before"
+  extra=$(printf '%s' "$s" | jq -Rc --arg d "$dir" 'split(" ") | map(tonumber) | {start: .[0:2], end: .[2:4], ms: 400, dir: $d}')
+  [ -n "$el" ] && extra=$(jq -nc --argjson a "$extra" --argjson t "$(target_json "$el")" '$a + {in: $t}')
+  rec_step "$from" scroll "$SID" "$extra"
+  show 0 "$(printf '%s (rolar %s)' "$from" "$dir")"
+}
+cmd_swipe() {
+  case "${1:-}" in   # swipe left|right|up|down [ms]: the finger crosses 60% of the screen through its middle
+    left) set -- 0.8 0.5 0.2 0.5 "${2:-300}" ;; right) set -- 0.2 0.5 0.8 0.5 "${2:-300}" ;;
+    up) set -- 0.5 0.75 0.5 0.25 "${2:-300}" ;; down) set -- 0.5 0.25 0.5 0.75 "${2:-300}" ;;
+  esac
+  [ $# -ge 4 ] || die "uso: navloom swipe x0 y0 x1 y1 [ms]   (frações da tela, 0 a 1) | swipe left|right|up|down [ms]"
+  load_conf; need_last
+  local from=$SID before=$HASH extra px py sc grab act=drag dir
+  px=$(awk -v v="$1" -v w="$W" 'BEGIN{print int(v*w)}'); py=$(awk -v v="$2" -v h="$H" 'BEGIN{print int(v*h)}')
+  sc=$(xawk -v MODE=scroll -v X="$px" -v Y="$py" -f "$LIB/find.awk" "$LAST")
+  grab=$(xawk -v MODE=at -v X="$px" -v Y="$py" -v REACH=0 -f "$LIB/find.awk" "$LAST")
+  dir=$(awk -v a="$1" -v b="$2" -v c="$3" -v d="$4" 'BEGIN{dx=c-a; dy=d-b; if((dy<0?-dy:dy)>=(dx<0?-dx:dx)) print (dy<0?"down":"up"); else print (dx<0?"right":"left")}')
+  swipe_frac "$1" "$2" "$3" "$4" "${5:-300}"
+  if [ -n "$sc" ]; then SCROLL_FROM=$from settle "$before"; else settle "$before"; fi
+  extra=$(jq -nc --argjson a "$1" --argjson b "$2" --argjson c "$3" --argjson d "$4" --argjson ms "${5:-300}" --arg dir "$dir" '{start: [$a, $b], end: [$c, $d], ms: $ms, dir: $dir}')
+  if [ -n "$sc" ]; then act=scroll; extra=$(jq -nc --argjson a "$extra" --argjson t "$(target_json "$sc")" '$a + {in: $t}')
+  elif [ -n "$grab" ]; then extra=$(jq -nc --argjson a "$extra" --argjson t "$(target_json "$grab")" '$a + {target: $t}'); fi
+  rec_step "$from" "$act" "$SID" "$extra"
+  show 0 "$from ($([ $act = scroll ] && echo rolar || echo arrastar) $dir)"
+}
+cmd_back() {
+  load_conf; need_last
+  local from=$SID before=$HASH
+  dev_key back; settle "$before"
+  add_edge "$from" back "" voltar "$SID"; rec_step "$from" back "$SID" '{}'
+  show 0 "$from (voltar)"
+}
+cmd_key() {
+  load_conf; need_last
+  local name="${1:-}" code from=$SID before=$HASH
+  [ -n "$name" ] || die "uso: navloom key <enter|back|home|tab|delete|search|KEYCODE_...>"
+  code=$name
+  dev_key "$name"; settle "$before"
+  if [ "$name" = home ]; then rec_step "$from" home "$SID" '{}'; else rec_step "$from" key "$SID" "$(jq -nc --arg c "$code" '{code: $c}')" "$name"; fi
+  show 0 "$from (tecla $name)"
+}
+cmd_launch() {
+  local fresh=0; [ "${1:-}" = --fresh ] && fresh=1
+  load_conf
+  do_launch $fresh
+  rec_step "" launch "$SID" '{}'
+  show 0 "abrir o app$( [ $fresh = 1 ] && echo ' do zero')"
+}
+cmd_observe() {
+  local all=0; [ "${1:-}" = --all ] && all=1
+  load_conf; observe_now; show $all
+}
+
+# ---------------------------------------------------------------- goto (BFS over the map)
+
+route() {   # from to -> lines "action<TAB>key<TAB>label<TAB>to"
+  awk -F'\t' -v S="$1" -v T="$2" '($2=="tap"||$2=="back"||$2=="longpress") && $1!=$5 {n++; f[n]=$1; a[n]=$2; k[n]=$3; l[n]=$4; t[n]=$5}
+    END{ q[1]=S; seen[S]=1; h=1; tl=1
+      while(h<=tl){ u=q[h++]; if(u==T) break; for(i=1;i<=n;i++) if(f[i]==u && !(t[i] in seen)){seen[t[i]]=1; via[t[i]]=i; q[++tl]=t[i]} }
+      if(!(T in seen)) exit 1
+      m=0; v=T; while(v!=S){ i=via[v]; path[++m]=i; v=f[i] }
+      for(j=m;j>=1;j--){ i=path[j]; print a[i]"\t"k[i]"\t"l[i]"\t"t[i] } }' "$MAP/edges.tsv"
+}
+cmd_goto() {
+  local dest="${1:-}" steps line a k l t el relaunched=0
+  [ -n "$dest" ] || die "uso: navloom goto <tela>"
+  load_conf
+  grep -q "^$dest	" "$MAP/screens.tsv" || die "tela desconhecida: $dest (veja \`navloom screens\`)"
+  observe_now
+  while [ "$SID" != "$dest" ]; do
+    steps=$(route "$SID" "$dest") || {
+      [ $relaunched = 0 ] || die "sem caminho conhecido até $dest"
+      relaunched=1; do_launch 1; continue; }
+    line=$(printf '%s\n' "$steps" | head -1)
+    a=$(ef "$line" 1); k=$(ef "$line" 2); l=$(ef "$line" 3); t=$(ef "$line" 4)
+    if [ "$a" = back ]; then dev_key back
+    else
+      el=$(xawk -v MODE=target -v KEY="$k" -v LABEL="$l" -f "$LIB/find.awk" "$LAST")
+      [ -n "$el" ] || die "em $SID não achei \"$l\" ($k) para ir a $t"
+      set -- $(center "$el"); dev_tap "$1" "$2"
+    fi
+    local before=$HASH; settle "$before"
+    say "  $a \"$l\" → $SID"
+    [ "$SID" = "$t" ] || [ "$SID" = "$dest" ] || { relaunched=${relaunched}; say "  (esperava $t)"; }
+  done
+  show 0 "goto $dest"
+}
+
+# ---------------------------------------------------------------- replay
+
+find_target_json() {   # target json -> E line on the last screen
+  local t="$1" key rid label kind path group
+  IFS=$'\x1f' read -r key rid label kind path group < <(printf '%s' "$t" | jq -r '[.key // "", .rid // "", .label // "", .kind // "", .path // "", .group // ""] | join("\u001f")')
+  xawk -v MODE=target -v KEY="$key" -v RID="$rid" -v LABEL="$label" -v KIND="$kind" -v PATHV="$path" -v GROUP="$group" -f "$LIB/find.awk" "$LAST"
+}
+cmd_replay() {
+  local fid="" keep="" from=1 file st n a to via t0 ok el x y tries before secret val
+  while [ $# -gt 0 ]; do case "$1" in --keep) keep=1 ;; --from) from="$2"; shift ;; *) fid="$1" ;; esac; shift; done
+  load_conf
+  [ -n "$fid" ] || die "uso: navloom replay <roteiro> [--keep] [--from N]"
+  file="$MAP/flows/$fid.json"; [ -f "$file" ] || file="$fid"
+  if [ ! -f "$file" ]; then file=$(ls "$MAP/flows/"*"$fid"*.json 2>/dev/null | tail -1); fi
+  [ -n "$file" ] && [ -f "$file" ] || die "roteiro não encontrado: $fid (veja \`navloom flows\`)"
+  t0=$(date +%s); QUIET=1
+  local total; total=$(jq '.steps | length' "$file")
+  local i=0
+  while IFS= read -r st; do
+    i=$((i + 1)); [ $i -lt "$from" ] && continue
+    n=$(printf '%s' "$st" | jq -r .n); a=$(printf '%s' "$st" | jq -r .action); to=$(printf '%s' "$st" | jq -r '.to // ""')
+    via=$(printf '%s' "$st" | jq -r '.via // .field // .dir // ""')
+    case "$a" in
+      launch)
+        if [ "$keep" = 1 ] || [ "$(jq -r '.fresh // true' "$file")" = false ]; then do_launch 0; else do_launch 1; fi ;;
+      tap|longpress|doubletap)
+        need_last
+        if printf '%s' "$st" | jq -e '.point and (.target | not)' >/dev/null; then
+          read -r x y < <(printf '%s' "$st" | jq -r --argjson w "$W" --argjson h "$H" '"\(.point[0] * $w | floor) \(.point[1] * $h | floor)"')
+        else
+          el=$(find_target_json "$(printf '%s' "$st" | jq -c '.target // {key: .key, label: .via}')"); tries=0
+          while [ -z "$el" ] && [ $tries -lt 3 ]; do
+            QUIET=1 cmd_scroll down >/dev/null; tries=$((tries + 1))
+            el=$(find_target_json "$(printf '%s' "$st" | jq -c '.target // {key: .key, label: .via}')")
+          done
+          [ -n "$el" ] || die "passo $n: não achei \"$via\" em $SID"
+          set -- $(center "$el"); x=$1; y=$2
+        fi
+        before=$HASH
+        case "$a" in
+          longpress) dev_long "$x" "$y" 800 ;;
+          doubletap) dev_double "$x" "$y" ;;
+          *) dev_tap "$x" "$y" ;;
+        esac
+        settle "$before" ;;
+      scroll|drag)
+        need_last; before=$HASH
+        if printf '%s' "$st" | jq -e .start >/dev/null; then
+          swipe_frac $(printf '%s' "$st" | jq -r '"\(.start[0]) \(.start[1]) \(.end[0]) \(.end[1]) \([(.ms // 300), 80] | max)"')
+          if [ "$a" = scroll ]; then SCROLL_FROM=$SID settle "$before"; else settle "$before"; fi
+        else QUIET=1 cmd_scroll "$(printf '%s' "$st" | jq -r '.dir // "down"')" >/dev/null; fi ;;
+      type)
+        need_last
+        el=$(find_target_json "$(printf '%s' "$st" | jq -c '{key: .key, label: .field}')")
+        [ -n "$el" ] || die "passo $n: não achei o campo \"$via\" em $SID"
+        secret=$(printf '%s' "$st" | jq -r '.secret // ""')
+        if [ -n "$secret" ]; then
+          val=""
+          for v in "$secret" "NAVLOOM_SECRET_$(printf '%s' "$secret" | tr a-z- A-Z_)"; do val=$(printenv "$v" 2>/dev/null || true); [ -n "$val" ] && { secret=$v; break; }; done
+          [ -n "$val" ] || die "PRECISA: passo $n digita um segredo; quem tem o valor exporta NAVLOOM_SECRET_$(printf '%s' "$secret" | tr a-z- A-Z_) no próprio terminal e roda: navloom replay $fid --from $n"
+          QUIET=1 cmd_type "$(ef "$el" 2)" --clear --secret-env "$secret" >/dev/null
+        else
+          printf '%s' "$st" | jq -e 'has("text")' >/dev/null || die "passo $n: o texto digitado em \"$via\" não foi capturado"
+          QUIET=1 cmd_type "$(ef "$el" 2)" "$(printf '%s' "$st" | jq -r .text)" --clear >/dev/null
+        fi ;;
+      back) need_last; before=$HASH; dev_key back; settle "$before" ;;
+      home) need_last; before=$HASH; dev_key home; settle "$before" ;;
+      key) need_last; before=$HASH; dev_key "$(printf '%s' "$st" | jq -r '.code // "enter"')"; settle "$before" ;;
+      auto) observe_now ;;
+      pinch) say "  [$n] pinça ($(printf '%s' "$st" | jq -r '.zoom // "?"')): não refeita, o adb não faz gesto com dois dedos"; continue ;;
+      *) die "passo $n: ação $a não se refaz sozinha" ;;
+    esac
+    # loading screens: give the expected screen a few more captures
+    tries=0
+    while [ -n "$to" ] && [ "$SID" != "$to" ] && [ $tries -lt 2 ] && [ "$a" != scroll ] && [ "$a" != drag ]; do sleep 0.5; observe_now; tries=$((tries + 1)); done
+    ok=""; [ -z "$to" ] || [ "$SID" = "$to" ] || ok="  (esperava $to)"
+    say "  [$n/$total] $a ${via:+\"$via\" }→ $SID$ok"
+    if [ -n "$ok" ] && [ "$a" != scroll ] && [ "$a" != drag ] && [ "$a" != auto ]; then
+      QUIET=0; show 0 "DIVERGIU no passo $n"; exit 3
+    fi
+  done < <(jq -c '.steps[]' "$file")
+  QUIET=0
+  say "REFEITO: $total passos em $(( $(date +%s) - t0 ))s, terminou em $SID"
+  show 0
+}
+
+# ---------------------------------------------------------------- user recording (watch)
+
+WATCH="$ST/watch"
+dev_now() { ash 'date +%s.%N'; }
+# wall clock minus the clock getevent uses (monotonic), from one log line read in both formats
+clock_offset() {
+  ash 'log -t navloomclk m; logcat -d -v epoch -s navloomclk:I | tail -1; logcat -d -v monotonic -s navloomclk:I | tail -1' | tr -d '\r' |
+    awk 'NR==1{e=$1} NR==2{m=$1} END{if (e != "" && m != "" && e > 1000000000) printf "%.3f", e - m; else print 0}'
+}
+touch_device() {   # -> "path maxx maxy"
+  ash 'getevent -pl 2>/dev/null' | awk '
+    /^add device/ {dev=$NF; name=""; mx=""; my=""}
+    /name:/ {name=$0}
+    /ABS_MT_POSITION_X/ {for(i=1;i<=NF;i++) if($i=="max"){v=$(i+1); sub(/,.*/,"",v); X[dev]=v}}
+    /ABS_MT_POSITION_Y/ {for(i=1;i<=NF;i++) if($i=="max"){v=$(i+1); sub(/,.*/,"",v); Y[dev]=v}; N[dev]=tolower(name)}
+    /^add device/ {ord[++no]=dev}
+    END{best=""; for(k=1;k<=no;k++){ d=ord[k]; if(!(d in X) || !(d in Y)) continue; s=(N[d] ~ /touchscreen/)?0:(N[d] ~ /touchpad/?2:1); if(best==""||s<bs){best=d; bs=s} }
+        if(best!="") print best, X[best], Y[best]}'
+}
+cmd_watch() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    start) watch_start "$@" ;;
+    stop) watch_stop ;;
+    status) watch_status ;;
+    build) watch_build "$@" ;;
+    *) die "uso: navloom watch start --name \"nome\" [--keep] | watch status | watch stop" ;;
+  esac
+}
+watch_start() {
+  local name="gravacao" keep=0 td fid dir tnow
+  while [ $# -gt 0 ]; do case "$1" in --name) name="$2"; shift ;; --keep) keep=1 ;; esac; shift; done
+  load_conf
+  is_ios && die "gravar a pessoa ainda é só no Android: o simulador iOS não expõe os toques (veja o README)"
+  [ -f "$WATCH" ] && die "já há uma gravação em andamento ($(cat "$WATCH")); \`navloom watch stop\` antes"
+  tnow=$(dev_now | tr -d '\r')
+  printf '%s' "$tnow" | grep -Eq '^[0-9]+\.[0-9]+$' || die "o relógio do aparelho não dá frações de segundo (date +%s.%N devolveu \"$tnow\")"
+  td=$(touch_device); [ -n "$td" ] || die "não achei o touchscreen em \`getevent -pl\`"
+  fid="$(date +%Y%m%d-%H%M%S)-$(printf '%s' "$name" | xfn slug gravacao)"
+  dir="$ST/watch-$fid"; mkdir -p "$dir/caps"
+  [ $keep = 1 ] || ash "am force-stop $APP" >/dev/null
+  start_app
+  set -- $td
+  {
+    echo "fid=$fid"; printf 'name=%q\n' "$name"; echo "fresh=$([ $keep = 1 ] && echo false || echo true)"
+    echo "start=$(dev_now | tr -d '\r')"; echo "started=$(now_iso)"
+    echo "dev=$1"; echo "maxx=$2"; echo "maxy=$3"; echo "w=$W"; echo "h=$H"; echo "clockoff=$(clock_offset)"
+  } > "$dir/meta"
+  # touches: -tt gives getevent a terminal, or the device buffers its output
+  nohup "$ADB" -s "$DEVICE" shell -t -t getevent -lt > "$dir/touch.raw" 2>/dev/null < /dev/null &
+  echo $! > "$dir/getevent.pid"
+  local k workers="${NAVLOOM_WATCH_WORKERS:-3}"
+  for k in $(seq 1 "$workers"); do
+    nohup "$NL_SELF" --map "$MAP" --device "$DEVICE" _capworker "$dir" "$k" "$workers" >/dev/null 2>&1 < /dev/null &
+    echo $! >> "$dir/workers.pid"
+  done
+  printf '%s\n' "$dir" > "$WATCH"
+  say "GRAVANDO \"$name\": o app abriu $([ $keep = 1 ] && echo 'de onde estava' || echo 'do zero'). Pode usar o aparelho no seu ritmo normal."
+  say "Para encerrar: navloom watch stop   (andamento: navloom watch status)"
+}
+cmd__capworker() {   # dir slot workers (background)
+  local dir="$1" slot="$2" n="$3" raw t0
+  load_conf
+  sleep "$(awk -v s="$slot" -v n="$n" 'BEGIN{printf "%.2f", (s-1)*2.4/n}')"
+  while [ ! -f "$dir/stop" ]; do
+    raw="$dir/caps/.tmp-$slot"
+    if capture_raw "$raw" "$slot"; then
+      t0=$(awk '/^@@T0 /{print $2; exit}' "$raw" | tr -d '\r')
+      mv "$raw" "$dir/caps/$t0-$slot.txt"
+    fi
+  done
+  rm -f "$dir/caps/.tmp-$slot"
+}
+watch_status() {
+  load_conf
+  [ -f "$WATCH" ] || { say "nenhuma gravação em andamento"; return 0; }
+  local dir; dir=$(cat "$WATCH")
+  . "$dir/meta"
+  local g; g=$(xawk -v DEV="$dev" -v W="$w" -v H="$h" -v MAXX="$maxx" -v MAXY="$maxy" -v OFF="${clockoff:-0}" -f "$LIB/gestures.awk" "$dir/touch.raw" | awk -v s="$start" '$2+0>=s' | wc -l | tr -d ' ')
+  say "GRAVANDO \"$name\": $g gestos e $(ls "$dir/caps" | grep -c '\.txt$') capturas de tela até agora"
+}
+watch_stop() {
+  load_conf
+  [ -f "$WATCH" ] || die "nenhuma gravação em andamento"
+  local dir pid; dir=$(cat "$WATCH")
+  sleep 1.2   # a capture after the last gesture shows where it led
+  touch "$dir/stop"
+  kill "$(cat "$dir/getevent.pid")" 2>/dev/null
+  for pid in $(cat "$dir/workers.pid" 2>/dev/null); do
+    local w=0; while kill -0 "$pid" 2>/dev/null && [ $w -lt 60 ]; do sleep 0.1; w=$((w + 1)); done
+    kill "$pid" 2>/dev/null
+  done
+  rm -f "$WATCH"
+  watch_build "$dir"
+}
+watch_build() {
+  local dir="$1" f scr caps gest out meta steps
+  load_conf
+  . "$dir/meta"
+  gest="$dir/gestures.tsv"; caps="$dir/caps.tsv"
+  # how each known screen looked before this session (a screen reached by a tap shows its top): used for a
+  # touch that came before any capture of the screen
+  if [ ! -d "$dir/prior" ]; then
+    mkdir -p "$dir/prior"
+    for f in "$MAP"/screens/*.sig; do [ -f "$f" ] || continue; f="${f%.sig}"
+      if [ -f "$f.first.scr" ]; then cp "$f.first.scr" "$dir/prior/$(basename "$f").scr"; elif [ -f "$f.scr" ]; then cp "$f.scr" "$dir/prior/"; fi
+    done
+  fi
+  xawk -v DEV="$dev" -v W="$w" -v H="$h" -v MAXX="$maxx" -v MAXY="$maxy" -v OFF="${clockoff:-0}" -f "$LIB/gestures.awk" "$dir/touch.raw" > "$gest"
+  : > "$caps.tmp"
+  for f in "$dir"/caps/*.txt; do
+    [ -f "$f" ] || continue
+    scr="${f%.txt}.scr"
+    parse_raw "$f" > "$scr" 2>/dev/null || { rm -f "$scr"; continue; }
+    identify "$scr"; [ "$ISNEW" = 1 ] && say "  tela nova: $SID"
+    awk -F'\t' -v f="$scr" -v sid="$SID" -v H="$h" '$1=="I"{i[$2]=$3} END{split(i["root"],r," "); kt=(i["kbd"]==1 && r[4]<0.92*H)?r[4]:0
+      print i["t"]"\t"i["t0"]"\t"i["t1"]"\t"f"\t"sid"\t"i["kbd"]"\t"kt}' "$scr" >> "$caps.tmp"
+  done
+  sort -n "$caps.tmp" > "$caps"; rm -f "$caps.tmp"
+  out="$dir/build.out"
+  xawk -v CAPS="$caps" -v GEST="$gest" -v EDGES="$MAP/edges.tsv" -v DIR="$MAP" -v PRIOR="$dir/prior" -v W="$w" -v H="$h" -v START="$start" -v SETTLE="${NAVLOOM_SETTLE:-0.25}" \
+    -f "$LIB/build.awk" > "$out" || { cat "$out" >&2; die "não deu para montar o roteiro (veja $dir)"; }
+  awk -F'\t' '$1=="EDGE"' "$out" | while IFS=$'\t' read -r _ fr ac ke la to; do add_edge "$fr" "$ac" "$ke" "$la" "$to"; done
+  steps="$dir/steps.jsonl"; awk -F'\t' '$1=="STEP"{sub(/^STEP\t/,""); print}' "$out" > "$steps"
+  awk -F'\t' '$1=="LOG"{sub(/^LOG\t/,""); print}' "$out" > "$dir/debug.log"
+  for f in $(cut -f5 "$caps" | sort -u); do visit "$f"; render_screen "$f"; done
+  render_map
+  meta=$(jq -nc --arg id "$fid" --arg name "$name" --arg app "$APP" --arg dev "$DEVICE" --arg s "$started" --arg f "$(now_iso)" --argjson fresh "$fresh" \
+    '{id: $id, name: $name, app: $app, platform: "android", device: $dev, started: $s, finished: $f, fresh: $fresh, by: "humano"}')
+  write_flow "$meta" "$steps"
+  grep -E '^\[[0-9]+\]' "$dir/debug.log" | sed 's/^/  /'
+  say "FIM: $(wc -l < "$steps" | tr -d ' ') passos. Roteiro: $FLOW_MD  (refazer: navloom replay $fid)"
+  say "Detalhes (gestos, capturas, decisões): $dir/debug.log"
+}
+
+# ---------------------------------------------------------------- agent recording
+
+cmd_rec() {
+  local sub="${1:-status}"; shift || true
+  load_conf
+  case "$sub" in
+    start)
+      local name="gravacao" keep=0 fid steps
+      while [ $# -gt 0 ]; do case "$1" in --name) name="$2"; shift ;; --keep) keep=1 ;; esac; shift; done
+      rec_on && die "já há uma gravação em andamento: $(awk -F= '$1=="fid"{print $2}' "$REC") (\`navloom rec stop\`)"
+      fid="$(date +%Y%m%d-%H%M%S)-$(printf '%s' "$name" | xfn slug gravacao)"
+      mkdir -p "$MAP/flows"; steps="$ST/rec-$fid.jsonl"; : > "$steps"
+      printf 'fid=%s\nname=%s\nsteps=%s\nstarted=%s\nfresh=%s\n' "$fid" "$name" "$steps" "$(now_iso)" "$([ $keep = 1 ] && echo false || echo true)" > "$REC"
+      do_launch $([ $keep = 1 ] && echo 0 || echo 1)
+      rec_step "" launch "$SID" '{}'
+      show 0 "GRAVANDO \"$name\" (agente): abrir o app$([ $keep = 1 ] || echo ' do zero')" ;;
+    stop)
+      rec_on || die "nenhuma gravação em andamento"
+      local fid name steps started fresh meta
+      fid=$(awk -F= '$1=="fid"{print $2}' "$REC"); name=$(awk -F= '$1=="name"{sub(/^name=/,""); print}' "$REC")
+      steps=$(rec_steps); started=$(awk -F= '$1=="started"{print $2}' "$REC"); fresh=$(awk -F= '$1=="fresh"{print $2}' "$REC")
+      meta=$(jq -nc --arg id "$fid" --arg name "$name" --arg app "$APP" --arg dev "$DEVICE" --arg s "$started" --arg f "$(now_iso)" --argjson fresh "$fresh" \
+        '{id: $id, name: $name, app: $app, platform: "android", device: $dev, started: $s, finished: $f, fresh: $fresh, by: "agente"}')
+      write_flow "$meta" "$steps"; rm -f "$REC" "$steps"
+      say "FIM: $(jq '.steps | length' "$MAP/flows/$fid.json") passos. Roteiro: $FLOW_MD  (refazer: navloom replay $fid)" ;;
+    status)
+      if rec_on; then say "GRAVANDO $(awk -F= '$1=="fid"{print $2}' "$REC"): $(wc -l < "$(rec_steps)" | tr -d ' ') passos"; else say "não está gravando"; fi ;;
+    *) die "uso: navloom rec start --name \"nome\" [--keep] | rec stop | rec status" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- map commands
+
+cmd_init() {
+  local app="" shots=1
+  while [ $# -gt 0 ]; do case "$1" in --app) app="$2"; shift ;; --no-screenshots) shots=0 ;; esac; shift; done
+  [ -n "$DEVICE" ] || DEVICE=$("$ADB" devices | awk 'NR>1&&$2=="device"{print $1}' | head -1)
+  [ -n "$DEVICE" ] && [ -n "$app" ] || die "uso: navloom init --device <id|udid> --app <pacote|bundle id> [--map pasta] [--no-screenshots]"
+  local size
+  if xcrun simctl list devices 2>/dev/null | grep -q "($DEVICE)"; then
+    PLATFORM=ios; APP=$app; ios_agent_start; size=$(ios_ask size | tr ' ' x)
+    [ -n "$size" ] || die "o agente iOS não respondeu (veja $(ios_dir)/agent.log)"
+  else
+    PLATFORM=android; size=$(ash 'wm size' | tr -d '\r' | grep -Eo '[0-9]+x[0-9]+' | tail -1)
+  fi
+  [ -n "$size" ] || die "aparelho $DEVICE não respondeu (\`adb devices\`)"
+  mkdir -p "$MAP/screens" "$MAP/flows" "$ST"; touch "$MAP/screens.tsv" "$MAP/edges.tsv"
+  conf_set app "$app"; conf_set device "$DEVICE"; conf_set platform "$PLATFORM"; conf_set w "${size%x*}"; conf_set h "${size#*x}"; conf_set screenshots "$shots"
+  [ -f "$MAP/.gitignore" ] || printf '.navloom/\n' > "$MAP/.gitignore"
+  say "mapa: $MAP  app: $app  aparelho: $DEVICE ($PLATFORM, $size)"
+}
+cmd_devices() {
+  [ -x "$ADB" ] && "$ADB" devices -l | awk 'NR>1&&$2=="device"{m=""; for(i=3;i<=NF;i++) if($i~/^model:/) m=substr($i,7); print $1"  android  "m}'
+  command -v xcrun >/dev/null && xcrun simctl list devices booted 2>/dev/null | awk -F'[()]' '/Booted/{n=$1; gsub(/^ +| +$/,"",n); print $2"  ios  "n}'
+  return 0
+}
+cmd_ios_agent() {
+  load_conf; is_ios || die "este mapa não é de um simulador iOS"
+  case "${1:-status}" in
+    start) ios_agent_start; say "agente iOS rodando em $DEVICE" ;;
+    stop) touch "$(ios_dir)/quit"; say "agente iOS parado" ;;
+    rebuild) rm -rf "${IOS_HOME:?}/build"; touch "$(ios_dir)/quit"; sleep 1; ios_agent_start; say "agente iOS recompilado" ;;
+    *) if ios_agent_up; then say "agente iOS rodando em $DEVICE"; else say "agente iOS parado"; fi ;;
+  esac
+}
+cmd_screens() {
+  load_conf
+  awk -F'\t' '$1!=""{printf "%-28s %-7s visitas=%-3s %s\n", $1, $2, $6, $5}' "$MAP/screens.tsv"
+}
+cmd_show() {
+  load_conf
+  local sid="${1:-$(cat "$ST/last.id" 2>/dev/null)}"
+  [ -f "$MAP/screens/$sid.md" ] || die "tela desconhecida: $sid"
+  render_screen "$sid"; cat "$MAP/screens/$sid.md"
+}
+cmd_name() {
+  load_conf
+  local sid="$1" name="$2" new f
+  grep -q "^$sid	" "$MAP/screens.tsv" || die "tela desconhecida: $sid"
+  new=$(printf '%s' "$name" | xfn slug tela)
+  if [ "$new" != "$sid" ] && grep -q "^$new	" "$MAP/screens.tsv"; then die "já existe a tela $new"; fi
+  awk -F'\t' -v OFS='\t' -v o="$sid" -v n="$new" -v nm="$name" '$1==o{$1=n; $5=nm} {print}' "$MAP/screens.tsv" > "$MAP/x.tmp" && mv "$MAP/x.tmp" "$MAP/screens.tsv"
+  awk -F'\t' -v OFS='\t' -v o="$sid" -v n="$new" '{if($1==o)$1=n; if($5==o)$5=n; print}' "$MAP/edges.tsv" > "$MAP/x.tmp" && mv "$MAP/x.tmp" "$MAP/edges.tsv"
+  if [ "$new" != "$sid" ]; then
+    for f in "$MAP/screens/$sid".*; do [ -f "$f" ] && mv "$f" "$MAP/screens/$new.${f##*.}"; done
+    rm -f "$MAP/screens/$sid.md"
+    [ "$(cat "$ST/last.id" 2>/dev/null)" = "$sid" ] && printf '%s\n' "$new" > "$ST/last.id"
+    for f in "$MAP"/flows/*.json; do [ -f "$f" ] || continue
+      jq --arg o "$sid" --arg n "$new" '.steps |= map(if .from == $o then .from = $n else . end | if .to == $o then .to = $n else . end)' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+      jq -r --argjson names "$(names_json)" -f "$LIB/flow-md.jq" "$f" > "${f%.json}.md"
+    done
+  fi
+  render_screen "$new"; render_map; say "$sid → $new \"$name\""
+}
+cmd_note() {
+  load_conf
+  local sid="$1" text="$2" el="" key=purpose
+  [ "${3:-}" = --element ] && el="$4"
+  [ -f "$MAP/screens/$sid.scr" ] || die "tela desconhecida: $sid"
+  if [ -n "$el" ]; then key=$(xawk -v MODE=resolve -v Q="$el" -f "$LIB/find.awk" "$MAP/screens/$sid.scr" | cut -f5); [ -n "$key" ] || die "elemento não encontrado: $el"; fi
+  touch "$MAP/screens/$sid.notes"
+  awk -F'\t' -v k="$key" '$1!=k' "$MAP/screens/$sid.notes" > "$MAP/x.tmp"; printf '%s\t%s\n' "$key" "$text" >> "$MAP/x.tmp"; mv "$MAP/x.tmp" "$MAP/screens/$sid.notes"
+  render_screen "$sid"; say "nota gravada em $sid${el:+ ($key)}"
+}
+cmd_flows() {
+  load_conf
+  local f
+  for f in "$MAP"/flows/*.json; do [ -f "$f" ] || continue
+    jq -r '"\(.id)  \(.by)  \(.steps | length) passos  \(.steps[0].to // "") → \(.steps[-1].to // "")  \"\(.name)\""' "$f"; done
+}
+cmd_map() { load_conf; local s; for s in $(cut -f1 "$MAP/screens.tsv"); do render_screen "$s"; done; render_map; say "$MAP/MAP.md"; }
+cmd_import() {   # import screens and edges from an appnav navmap.json (nav-loom-skills)
+  load_conf
+  local nm="${1:-}"; [ -f "$nm" ] || die "uso: navloom import-appnav <navmap.json>"
+  mkdir -p "$MAP/screens"
+  jq -r '.screens | to_entries[] | [.key, (.value.kind // "screen"), (.value.activity // ""), (.value.header // ""), (.value.name // .key), (.value.visits // 0), (.value.first_seen // ""), (.value.last_seen // "")] | @tsv' "$nm" > "$MAP/screens.tsv"
+  local id; for id in $(cut -f1 "$MAP/screens.tsv"); do jq -r --arg id "$id" '.screens[$id].signature[]' "$nm" | sort > "$MAP/screens/$id.sig"; done
+  jq -r '.edges[] | [.from, .action, (.key // ""), (.label // ""), .to, (.count // 1)] | @tsv' "$nm" > "$MAP/edges.tsv"
+  say "importadas $(wc -l < "$MAP/screens.tsv" | tr -d ' ') telas e $(wc -l < "$MAP/edges.tsv" | tr -d ' ') transições"
+}
+
+usage() {
+  cat <<'EOF'
+navloom: navegar, gravar e refazer apps Android (adb) e iOS (simulador) (bash + awk + jq)
+
+  navloom devices | init --device <id> --app <pacote> [--map pasta] [--no-screenshots]
+  navloom observe [--all] | launch [--fresh] | tap <eN|texto|#id|x,y> [--long|--double]
+  navloom type <campo> "texto" [--clear] [--submit] | type <campo> --secret-env VAR
+  navloom scroll down|up|left|right [--in eN] | swipe x0 y0 x1 y1 [ms] | swipe left|right|up|down | back | key <nome>
+  navloom goto <tela> | screens | show [tela] | name <tela> "Nome" | note <tela> "texto" [--element eN] | map
+  navloom rec start --name "nome" [--keep] | rec status | rec stop        (gravar o que o agente faz)
+  navloom watch start --name "nome" [--keep] | watch status | watch stop  (gravar o que a pessoa faz)
+  navloom replay <roteiro> [--keep] [--from N] | flows
+  navloom import-appnav <navmap.json> | ios-agent start|stop|status|rebuild
+
+Opções: --map <pasta> (ou NAVLOOM_MAP; padrão ./navloom-map), --device <id> (ou NAVLOOM_DEVICE)
+EOF
+}
+
+cmd="${1:-help}"; shift || true
+case "$cmd" in
+  devices) cmd_devices ;; init) cmd_init "$@" ;; observe) cmd_observe "$@" ;; launch) cmd_launch "$@" ;;
+  tap) cmd_tap "$@" ;; longpress) cmd_tap "$@" --long ;; type) cmd_type "$@" ;; scroll) cmd_scroll "$@" ;; swipe) cmd_swipe "$@" ;;
+  back) cmd_back ;; key) cmd_key "$@" ;; wait) sleep "${1:-1}"; load_conf; observe_now; show 0 ;;
+  goto) cmd_goto "$@" ;; screens) cmd_screens ;; show) cmd_show "$@" ;; name) cmd_name "$@" ;; note) cmd_note "$@" ;; map) cmd_map ;;
+  rec) cmd_rec "$@" ;; ios-agent) cmd_ios_agent "$@" ;; watch) cmd_watch "$@" ;; _capworker) cmd__capworker "$@" ;;
+  replay) cmd_replay "$@" ;; flows) cmd_flows ;; import-appnav) cmd_import "$@" ;;
+  version|--version) say "navloom $VERSION" ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 2 ;;
+esac

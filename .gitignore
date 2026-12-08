@@ -1,0 +1,7 @@
+.DS_Store
+navloom-map/
+.navloom/
+xcuserdata/
+ios/build/
+DerivedData/
+*.xcresult
